@@ -440,17 +440,27 @@ impl Client {
         &self,
         reference: &Reference,
         op: RegistryOperation,
-    ) -> Option<RegistryTokenType> {
+    ) -> Result<Option<RegistryTokenType>> {
         let registry = reference.resolve_registry();
-        let auth = self.auth_store.read().await.get(registry)?.clone();
-        match self.tokens.get(reference, op).await {
-            Some(token) => Some(token),
-            None => {
-                let token = self._auth(reference, &auth, op).await.ok()??;
-                self.tokens.insert(reference, op, token.clone()).await;
-                Some(token)
-            }
+        let Some(auth) = self.auth_store.read().await.get(registry).cloned() else {
+            return Ok(None);
+        };
+        if let Some(token) = self.tokens.get(reference, op).await {
+            return Ok(Some(token));
         }
+
+        let preserve_transient_status = matches!(op, RegistryOperation::Pull);
+        let token = match self
+            ._auth(reference, &auth, op, preserve_transient_status)
+            .await
+        {
+            Ok(Some(token)) => token,
+            Err(error @ OciDistributionError::ServerError { .. }) => return Err(error),
+            // Preserve the anonymous fallback for other authentication results.
+            _ => return Ok(None),
+        };
+        self.tokens.insert(reference, op, token.clone()).await;
+        Ok(Some(token))
     }
 
     /// Fetches the available Tags for the given Reference
@@ -484,6 +494,7 @@ impl Client {
         let request = RequestBuilderWrapper {
             client: self,
             request_builder: request,
+            auth_failure: None,
         };
         let res = request
             .apply_auth(image, op)
@@ -554,6 +565,7 @@ impl Client {
         let request = RequestBuilderWrapper {
             client: self,
             request_builder: self.client.head(&url),
+            auth_failure: None,
         };
 
         let res = request
@@ -810,7 +822,7 @@ impl Client {
         self.store_auth_if_needed(image.resolve_registry(), authentication)
             .await;
         // preserve old caching behavior
-        match self._auth(image, authentication, operation).await {
+        match self._auth(image, authentication, operation, false).await {
             Ok(Some(RegistryTokenType::Bearer(token))) => {
                 self.tokens
                     .insert(image, operation, RegistryTokenType::Bearer(token.clone()))
@@ -838,6 +850,7 @@ impl Client {
         image: &Reference,
         authentication: &RegistryAuth,
         operation: RegistryOperation,
+        preserve_transient_status: bool,
     ) -> Result<Option<RegistryTokenType>> {
         debug!("Authorizing for image: {:?}", image);
         // The version request will tell us where to go.
@@ -908,6 +921,17 @@ impl Client {
                     .map_err(|e| OciDistributionError::RegistryTokenDecodeError(e.to_string()))?;
                 debug!("Successfully authorized for image '{:?}'", image);
                 Ok(Some(RegistryTokenType::Bearer(token)))
+            }
+            status
+                if preserve_transient_status
+                    && (matches!(status.as_u16(), 408 | 429)
+                        || (status.is_server_error() && !matches!(status.as_u16(), 501 | 505))) =>
+            {
+                Err(OciDistributionError::ServerError {
+                    code: status.as_u16(),
+                    url: "registry token endpoint".to_string(),
+                    message: "temporary token request failure".to_string(),
+                })
             }
             _ => {
                 let reason = auth_res.text().await?;
@@ -1164,13 +1188,16 @@ impl Client {
         let url = self.to_v2_manifest_url(image);
         debug!("Pulling image manifest from {}", url);
 
-        let res = RequestBuilderWrapper::from_client(self, |client| client.get(&url))
+        let RequestBuilderWrapper {
+            request_builder,
+            auth_failure,
+            ..
+        } = RequestBuilderWrapper::from_client(self, |client| client.get(&url))
             .apply_accept(accepted_media_types)?
             .apply_auth(image, RegistryOperation::Pull)
-            .await?
-            .into_request_builder()
-            .send()
             .await?;
+        let res = request_builder.send().await?;
+        let res = resolve_pull_auth_failure(res, auth_failure)?;
         let status = res.status();
         let headers = res.headers().clone();
         let body = res.bytes().await?;
@@ -1492,11 +1519,14 @@ impl Client {
         let layer = layer.as_layer_descriptor();
         let url = self.to_v2_blob_url(image, layer.digest);
 
-        let mut request = RequestBuilderWrapper::from_client(self, |client| client.get(&url))
+        let RequestBuilderWrapper {
+            request_builder: mut request,
+            mut auth_failure,
+            ..
+        } = RequestBuilderWrapper::from_client(self, |client| client.get(&url))
             .apply_accept(MIME_TYPES_DISTRIBUTION_MANIFEST)?
             .apply_auth(image, RegistryOperation::Pull)
-            .await?
-            .into_request_builder();
+            .await?;
         if let (Some(off), Some(len)) = (offset, length) {
             let end = (off + len).saturating_sub(1);
             request = request.header(
@@ -1534,12 +1564,13 @@ impl Client {
                             HeaderValue::from_str(&format!("bytes={offset}-")).unwrap(),
                         );
                     }
-                    response = request.send().await?
+                    response = request.send().await?;
+                    auth_failure = None;
                 }
             }
         }
 
-        Ok(response)
+        resolve_pull_auth_failure(response, auth_failure)
     }
 
     /// Begins a session to push an image to registry in a monolithical way
@@ -2043,6 +2074,7 @@ impl Client {
         let request = RequestBuilderWrapper {
             client: self,
             request_builder: request,
+            auth_failure: None,
         };
         let res = request
             .apply_auth(image, op)
@@ -2304,12 +2336,24 @@ async fn stream_from_response(
     })
 }
 
+/// Preserve successful anonymous pulls when a token service is unavailable.
+fn resolve_pull_auth_failure(
+    response: Response,
+    auth_failure: Option<OciDistributionError>,
+) -> Result<Response> {
+    match (response.status(), auth_failure) {
+        (StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, Some(error)) => Err(error),
+        _ => Ok(response),
+    }
+}
+
 /// The request builder wrapper allows to be instantiated from a
 /// `Client` and allows composable operations on the request builder,
 /// to produce a `RequestBuilder` object that can be executed.
 struct RequestBuilderWrapper<'a> {
     client: &'a Client,
     request_builder: RequestBuilder,
+    auth_failure: Option<OciDistributionError>,
 }
 
 // RequestBuilderWrapper type management
@@ -2325,6 +2369,7 @@ impl<'a> RequestBuilderWrapper<'a> {
         RequestBuilderWrapper {
             client,
             request_builder,
+            auth_failure: None,
         }
     }
 
@@ -2354,6 +2399,7 @@ impl<'a> RequestBuilderWrapper<'a> {
         Ok(RequestBuilderWrapper {
             client: self.client,
             request_builder,
+            auth_failure: None,
         })
     }
 
@@ -2421,11 +2467,16 @@ impl<'a> RequestBuilderWrapper<'a> {
             return Ok(RequestBuilderWrapper {
                 client: self.client,
                 request_builder: self.cloned_request_builder()?,
+                auth_failure: None,
             });
         }
 
         let mut headers = HeaderMap::new();
-        if let Some(token) = self.client.get_auth_token(image, op).await {
+        let (token, auth_failure) = match self.client.get_auth_token(image, op).await {
+            Ok(token) => (token, None),
+            Err(error) => (None, Some(error)),
+        };
+        if let Some(token) = token {
             match token {
                 RegistryTokenType::Bearer(token) => {
                     debug!("Using bearer token authentication.");
@@ -2439,6 +2490,7 @@ impl<'a> RequestBuilderWrapper<'a> {
                             .cloned_request_builder()?
                             .headers(headers)
                             .basic_auth(username.to_string(), Some(password.to_string())),
+                        auth_failure: None,
                     });
                 }
             }
@@ -2446,6 +2498,7 @@ impl<'a> RequestBuilderWrapper<'a> {
         Ok(RequestBuilderWrapper {
             client: self.client,
             request_builder: self.cloned_request_builder()?.headers(headers),
+            auth_failure,
         })
     }
 }
